@@ -1188,30 +1188,46 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, basePath) {
 			return nil, nil, nil, fmt.Errorf("%w: Terraform file %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
 		}
-		dir := filepath.Dir(basePath)
+		dir, err := filepath.Abs(filepath.Dir(basePath))
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		td := NewTerraformDirectory(dir, workspaceDir)
 		wls, errs := td.GetWorkloads(dir)
+		var skips []SkippedManifest
 		if resources, ok := onlyTerraformResourceErrors(errs); ok {
 			logTerraformUnresolvedResources(ctx, dir, resources, errs)
-			return wls, []SkippedManifest{terraformUnresolvedResourcesSkip(dir, resources)}, td.SourceLocations(), nil
-		}
-		if len(errs) > 0 {
+			skips = append(skips, terraformUnresolvedResourcesSkip(dir, resources))
+		} else if len(errs) > 0 {
 			return wls, nil, td.SourceLocations(), fmt.Errorf("failed to render Terraform resources from %q: %w", dir, errors.Join(errs...))
 		}
-		return wls, nil, td.SourceLocations(), nil
-	}
 
-	dirs, discoveryErrs := listTerraformDirs(basePath, filter)
-	for _, err := range discoveryErrs {
-		logger.L().Ctx(ctx).Warning("Skipping path while discovering Terraform directories", helpers.Error(err))
-	}
-	if len(dirs) == 0 {
-		return nil, nil, nil, nil
+		if len(td.moduleCalls) == 0 {
+			return wls, skips, td.SourceLocations(), nil
+		}
+		dirs := discoverTerraformDirectories(ctx, dir, filter)
+		maps.Copy(locations, td.SourceLocations())
+		load := newTerraformModuleLoad(ctx, dirs, dir, workspaceDir, locations)
+		load.skips = skips
+		load.addWorkloads(wls)
+		// An explicit file renders its containing configuration and its
+		// module calls without scanning unrelated subdirectories as roots.
+		load.renderModuleCalls(td.moduleCalls, []string{dir})
+		return load.workloads, load.skips, locations, nil
 	}
 
 	root := ""
 	if isTerraformDirectory(basePath) {
-		root = basePath
+		var err error
+		root, err = filepath.Abs(basePath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		basePath = root
+	}
+	dirs := discoverTerraformDirectories(ctx, basePath, filter)
+	if len(dirs) == 0 {
+		return nil, nil, nil, nil
 	}
 	load := newTerraformModuleLoad(ctx, dirs, root, workspaceDir, locations)
 	if err := load.run(dirs); err != nil {
@@ -1221,6 +1237,14 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		return load.workloads, load.skips, locations, err
 	}
 	return load.workloads, load.skips, locations, nil
+}
+
+func discoverTerraformDirectories(ctx context.Context, path string, filter *PathFilter) []string {
+	dirs, errs := listTerraformDirs(path, filter)
+	for _, err := range errs {
+		logger.L().Ctx(ctx).Warning("Skipping path while discovering Terraform directories", helpers.Error(err))
+	}
+	return dirs
 }
 
 // LoadResourcesFromFiles globs input for plain YAML/JSON manifests and loads them. renderedCharts

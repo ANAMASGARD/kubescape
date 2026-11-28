@@ -98,6 +98,42 @@ module "app" {
 		"the module is scanned with the values its caller passes, not on its own with its defaults")
 }
 
+func TestTerraformFileRendersLocalModuleCalls(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "app" {
+  source     = "./modules/app"
+  name       = var.name
+  privileged = true
+}
+module "excluded" {
+  source = "./modules/excluded"
+}
+`,
+		"variables.tf": `
+variable "name" {
+  default = "web"
+}
+`,
+		"modules/app/main.tf":       moduleAppTerraform,
+		"modules/excluded/main.tf":  moduleAppTerraform,
+		"modules/unrelated/main.tf": moduleAppTerraform,
+	})
+	filter, err := NewPathFilter(dir, []string{"modules/excluded/"})
+	require.NoError(t, err)
+	t.Chdir(dir)
+	for _, path := range []string{"main.tf", filepath.Join(dir, "main.tf")} {
+		workloads, skips, locations, err := LoadResourcesFromTerraformWithLocations(context.Background(), path, filter, dir)
+		require.NoError(t, err)
+		require.Empty(t, skips)
+		assert.Equal(t, map[string]interface{}{"web": true}, privilegedByDeployment(t, workloads))
+		assert.Equal(t, 1, deploymentCount(workloads))
+		source := filepath.Join(dir, "modules", "app", "main.tf")
+		require.Len(t, workloads[source], 1)
+		assert.Contains(t, locations, terraformWorkloadPath(source, 0))
+	}
+}
+
 func TestTerraformModuleCallValuesFromRootVariablesAndLocals(t *testing.T) {
 	dir := writeTerraformTree(t, map[string]string{
 		"main.tf": `
@@ -235,11 +271,23 @@ module "app" {
 `,
 	})
 
-	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
-	require.NoError(t, err)
-	assert.Equal(t, map[string]interface{}{"app": false}, privilegedByDeployment(t, workloads),
-		"the directory the scan starts on is scanned as before, not through an example below it")
-	assert.Equal(t, 1, deploymentCount(workloads))
+	t.Chdir(dir)
+	for _, path := range []string{dir, "."} {
+		workloads, err := LoadResourcesFromTerraform(context.Background(), path)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]interface{}{"app": false}, privilegedByDeployment(t, workloads), "scan root %q", path)
+		assert.Equal(t, 1, deploymentCount(workloads))
+	}
+}
+
+func TestTerraformRelativeScanRootReturnsRenderError(t *testing.T) {
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf":             `resource "kubernetes_deployment_v1" "broken" {`,
+		"modules/app/main.tf": moduleAppTerraform,
+	})
+	t.Chdir(dir)
+	_, _, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), ".", nil)
+	require.ErrorContains(t, err, "failed to render Terraform resources")
 }
 
 func TestTerraformModuleFallbackWaitsForItsCaller(t *testing.T) {
@@ -269,6 +317,44 @@ module "a" {
 	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]interface{}{"from-x": true}, privilegedByDeployment(t, workloads))
+	assert.Equal(t, 1, deploymentCount(workloads))
+}
+
+func TestTerraformModuleFallbackWaitsForLaterCallsToItsCaller(t *testing.T) {
+	// The first call to b skips a. A later call from z enables a, so a
+	// must wait for z's fallback even though b has already rendered.
+	dir := writeTerraformTree(t, map[string]string{
+		"main.tf": `
+module "b" {
+  source = "./modules/b"
+}
+module "z" {
+  source = "./modules/z"
+  count  = 0
+}
+`,
+		"modules/b/main.tf": `
+variable "replicas" {
+  default = 0
+}
+module "a" {
+  source = "../a"
+  count  = var.replicas
+  name   = "from-b"
+}
+`,
+		"modules/z/main.tf": `
+module "b" {
+  source   = "../b"
+  replicas = 1
+}
+`,
+		"modules/a/main.tf": moduleAppTerraform,
+	})
+
+	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{"from-b": false}, privilegedByDeployment(t, workloads))
 	assert.Equal(t, 1, deploymentCount(workloads))
 }
 

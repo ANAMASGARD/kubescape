@@ -241,10 +241,9 @@ type terraformModuleLoad struct {
 	// itself. It is always scanned as a root module, as before, even when an
 	// example below it calls it.
 	root         string
-	dirs         map[string]bool     // every Terraform directory found under the scan root
-	callers      map[string][]string // directories another directory calls as a local module, with their callers
-	rendered     map[string]bool     // called directories rendered through at least one call
-	done         map[string]bool     // directories rendered, or tried, as a root or through a call
+	dirs         map[string]bool // every Terraform directory found under the scan root
+	rendered     map[string]bool // called directories rendered through at least one call
+	standalone   map[string]bool // directories selected for standalone rendering
 	calls        int
 	limitWarned  bool
 	locations    map[string]SourceLocation
@@ -258,16 +257,14 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 		ctx:          ctx,
 		workspaceDir: workspaceDir,
 		dirs:         make(map[string]bool, len(dirs)),
-		callers:      terraformModuleCallers(dirs, workspaceDir),
 		rendered:     map[string]bool{},
-		done:         map[string]bool{},
+		standalone:   map[string]bool{},
 		locations:    locations,
 		workloads:    map[string][]workloadinterface.IMetadata{},
 		indexOffsets: map[string]int{},
 	}
 	if root != "" {
 		l.root = filepath.Clean(root)
-		delete(l.callers, l.root)
 	}
 	for _, dir := range dirs {
 		l.dirs[filepath.Clean(dir)] = true
@@ -278,32 +275,33 @@ func newTerraformModuleLoad(ctx context.Context, dirs []string, root, workspaceD
 // run renders every root module and the local modules it calls. A called
 // module that no call rendered (its callers failed to render, every call
 // failed to render, or a call's count or for_each could not be resolved or
-// was empty) is still scanned on its own, as before, once all its callers
-// have been tried, so a module is never scanned both on its own and through
-// a call.
+// was empty) is still scanned on its own. Even a module already rendered
+// through a call can reach more callees with different inputs, so it becomes
+// final only after all of its callers are final.
 func (l *terraformModuleLoad) run(dirs []string) error {
+	callers := terraformModuleCallers(dirs, l.workspaceDir)
+	delete(callers, l.root)
+	finalized := make(map[string]bool, len(dirs))
 	var pending []string
 	for _, dir := range dirs {
-		if len(l.callers[filepath.Clean(dir)]) > 0 {
+		clean := filepath.Clean(dir)
+		if len(callers[clean]) > 0 {
 			pending = append(pending, dir)
 			continue
 		}
-		if err := l.renderRoot(dir, filepath.Clean(dir) == l.root); err != nil {
+		if err := l.renderRoot(dir, clean == l.root); err != nil {
 			return err
 		}
+		finalized[clean] = true
 	}
 	for len(pending) > 0 {
 		var next []string
 		progress := false
 		for _, dir := range pending {
 			clean := filepath.Clean(dir)
-			if l.rendered[clean] {
-				progress = true
-				continue
-			}
 			ready := true
-			for _, caller := range l.callers[clean] {
-				if !l.done[caller] {
+			for _, caller := range callers[clean] {
+				if !finalized[caller] {
 					ready = false
 					break
 				}
@@ -313,15 +311,23 @@ func (l *terraformModuleLoad) run(dirs []string) error {
 				continue
 			}
 			progress = true
-			if err := l.renderRoot(dir, false); err != nil {
-				return err
+			if !l.rendered[clean] {
+				if err := l.renderRoot(dir, false); err != nil {
+					return err
+				}
 			}
+			finalized[clean] = true
 		}
 		if !progress {
-			// Modules that only call each other: scan the first on its own.
-			if err := l.renderRoot(next[0], false); err != nil {
-				return err
+			// Break a dependency cycle to retain best-effort coverage.
+			dir := next[0]
+			clean := filepath.Clean(dir)
+			if !l.rendered[clean] {
+				if err := l.renderRoot(dir, false); err != nil {
+					return err
+				}
 			}
+			finalized[clean] = true
 			next = next[1:]
 		}
 		pending = next
@@ -339,7 +345,6 @@ func (l *terraformModuleLoad) addWorkloads(wls map[string][]workloadinterface.IM
 // explicit is true when dir is the directory the scan was started on, where a
 // render error fails the scan instead of being skipped.
 func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
-	l.done[filepath.Clean(dir)] = true
 	if l.workspaceDir != "" && !pathcontainment.IsPathContained(l.workspaceDir, dir) {
 		if explicit {
 			return fmt.Errorf("%w: Terraform directory %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, dir)
@@ -387,6 +392,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 			l.skips = append(l.skips, terraformUnresolvedResourcesSkip(dir, resources))
 		}
 	}
+	l.standalone[filepath.Clean(dir)] = true
 	l.addWorkloads(wls)
 	l.renderModuleCalls(td.moduleCalls, []string{filepath.Clean(dir)})
 	return nil
@@ -404,6 +410,10 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		}
 		if slices.Contains(stack, call.dir) {
 			logger.L().Ctx(l.ctx).Warning("Skipping Terraform module call that calls a module already being rendered", helpers.String("module", call.name), helpers.String("path", call.dir))
+			continue
+		}
+		if l.standalone[call.dir] {
+			// A cycle can reach a module after it was selected as a fallback.
 			continue
 		}
 		if len(stack) > maxTerraformModuleDepth || l.calls >= maxTerraformModuleCalls {
@@ -433,9 +443,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		}
 		resources, resourceErrs, others := splitTerraformResourceErrors(errs)
 		if len(errs) > 0 && !onlyTerraformMissingOverrideTargets(others) {
-			// The module is scanned on its own instead once its callers are
-			// done, unless another call to it renders.
-			logger.L().Ctx(l.ctx).Warning("Terraform module call failed to render; the module is scanned with its own defaults instead",
+			logger.L().Ctx(l.ctx).Warning("Skipping Terraform module call that failed to render",
 				helpers.String("module", call.name), helpers.String("path", call.dir), helpers.Error(errors.Join(errs...)))
 			l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: "failed to render Terraform module call; see scan logs for details"})
 			continue
@@ -450,7 +458,6 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 			}
 		}
 		l.rendered[call.dir] = true
-		l.done[call.dir] = true
 		maps.Copy(l.locations, td.SourceLocations())
 		l.addWorkloads(wls)
 		l.renderModuleCalls(td.moduleCalls, append(slices.Clone(stack), call.dir))
