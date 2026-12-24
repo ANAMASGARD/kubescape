@@ -1,0 +1,28 @@
+name: Check validate-contract coverage on Windows
+on:
+  push:
+    branches: [verify/6353-matched-windows-output]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - shell: pwsh
+        run: |
+          foreach ($rev in @("HEAD^", "HEAD")) {
+            git restore --source=$rev -- cmd/scan/validate_contract_test.go
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            git hash-object cmd/scan/validate_contract_test.go
+            go test -v -count=1 ./cmd/scan -run '^Test(ValidateContractCommandWritesOutputFile|WindowsValidateContractCommand.*)$'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
